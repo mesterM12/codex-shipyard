@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Discover Shipyard models and launch Codex with matching native metadata.
+
+Uses only Python's standard library. Importing this file performs no I/O; main()
+handles user-facing failures and run() performs setup before replacing the process.
+"""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+
+BASE_URL_ENV = "SHIPYARD_AI_BASE_URL"
+CATALOG_URL = (
+    "https://raw.githubusercontent.com/openai/codex/"
+    "rust-v{version}/codex-rs/models-manager/models.json"
+)
+VERSION_TIMEOUT = 10
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+ERROR_MESSAGE = (
+    "Shipyard Codex setup failed.\n"
+    "Check ~/.config/shipyard-ai/api-key and base-url, and gateway/network access."
+)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Do not forward the API key, or trust metadata from a redirected URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch_json(url, *, timeout, key=None):
+    headers = {"Authorization": "Bearer " + key} if key is not None else {}
+    request = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(_NoRedirects())
+    with opener.open(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def gateway_base_url(raw):
+    """Validate a gateway base URL such as https://gateway.example/v1."""
+    raw = raw.strip()
+    parts = urllib.parse.urlsplit(raw)
+    # The key is sent to this URL, so plain HTTP is only accepted on loopback.
+    secure = parts.scheme == "https" or (
+        parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS
+    )
+    if not secure or not parts.hostname or parts.query or parts.fragment or parts.username:
+        raise ValueError("invalid gateway URL")
+    return raw.rstrip("/")
+
+
+def _base_url(home):
+    raw = os.environ.get(BASE_URL_ENV, "").strip()
+    if not raw:
+        raw = (home / ".config/shipyard-ai/base-url").read_text(encoding="utf-8")
+    return gateway_base_url(raw)
+
+
+def _gateway_ids(payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("invalid model list")
+    return {
+        model["id"]
+        for model in payload["data"]
+        if isinstance(model, dict) and isinstance(model.get("id"), str)
+    }
+
+
+def _codex_version(mise):
+    output = subprocess.check_output(
+        [mise, "exec", "--", "codex", "--version"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=VERSION_TIMEOUT,
+    )
+    # Keep prerelease/build suffixes: metadata must come from the exact tag, not
+    # a similarly numbered stable release. Only version characters enter the URL.
+    match = re.fullmatch(
+        r"codex(?:-cli)?\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
+        r"(?:\+[0-9A-Za-z.-]+)?)",
+        output.strip(),
+    )
+    if not match:
+        raise ValueError("cannot determine Codex version")
+    return match.group(1)
+
+
+def _filter_catalog(catalog, ids):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("models"), list):
+        raise ValueError("invalid native catalog")
+    models = [
+        model
+        for model in catalog["models"]
+        if isinstance(model, dict)
+        and isinstance(model.get("slug"), str)
+        and model["slug"] in ids
+        and model.get("visibility") == "list"
+    ]
+    if not models:
+        raise ValueError("no matching listed native models")
+    return {**catalog, "models": models}
+
+
+def _write_cache(home, catalog):
+    directory = home / ".cache/shipyard-ai"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Pin the directory and reject a symlink at the application cache boundary.
+    # All operations below are relative to that fd, avoiding directory-swap races.
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = None
+    try:
+        os.fchmod(directory_fd, 0o700)
+        for _ in range(10):
+            candidate = ".codex-models-" + secrets.token_hex(16) + ".tmp"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory_fd,
+                )
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        else:
+            raise OSError("cannot create unique cache file")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(catalog, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # replace() replaces a destination symlink itself, never its target.
+        os.replace(
+            temporary,
+            "codex-models.json",
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        temporary = None
+        os.fsync(directory_fd)
+    finally:
+        try:
+            if temporary is not None:
+                os.unlink(temporary, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+def run(argv, *, home=None):
+    """Set up the native catalog and exec mise, preserving every Codex argument."""
+    # Clear legacy exports before even the version-check subprocess is started.
+    os.environ.pop("SHIPYARD_AI_API_KEY", None)
+    home = Path.home() if home is None else Path(home)
+    key = (home / ".config/shipyard-ai/api-key").read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[\x21-\x7e]+", key):
+        raise ValueError("missing or invalid API key")
+    base_url = _base_url(home)
+    ids = _gateway_ids(_fetch_json(base_url + "/models", timeout=10, key=key))
+    mise = str(home / ".local/bin/mise")
+    version = _codex_version(mise)
+    catalog = _fetch_json(CATALOG_URL.format(version=version), timeout=15)
+    _write_cache(home, _filter_catalog(catalog, ids))
+    # Codex resolves auth through its provider token command.
+    os.execv(mise, [mise, "exec", "--", "codex", *argv])
+
+
+def main(argv=None):
+    try:
+        run(sys.argv[1:] if argv is None else argv)
+    except (
+        OSError, ValueError, TypeError, KeyError,
+        subprocess.SubprocessError, http.client.HTTPException,
+    ):
+        # Never print remote bodies, URLs, subprocess output or exception text:
+        # any of them may contain the API key or other sensitive information.
+        print(ERROR_MESSAGE, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

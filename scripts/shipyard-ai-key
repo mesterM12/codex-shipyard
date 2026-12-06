@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Codex provider token command. Its stdout is private authentication output."""
+from pathlib import Path
+import re
+import sys
+
+
+def main():
+    try:
+        key = (Path.home() / ".config/shipyard-ai/api-key").read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[\x21-\x7e]+", key):
+            raise ValueError()
+    except (OSError, UnicodeError, ValueError):
+        print("Shipyard key is missing or invalid; run shipyard-ai-setup.", file=sys.stderr)
+        return 1
+    sys.stdout.write(key)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
